@@ -34,7 +34,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
 class DiziPal : MainAPI() {
-    override var mainUrl              = "https://dizipal1602.com"
+    override var mainUrl              = "https://dizipal1603.com"
     override var name                 = "DiziPal"
     override val hasMainPage          = true
     override var lang                 = "tr"
@@ -64,6 +64,46 @@ class DiziPal : MainAPI() {
         }
     }
 
+    // ! Domain değişikliklerini uygulama içinde takip et:
+    // ! Eski domain yeni domaine 301 ile yönlendirdiği için repo güncellenmeden de doğru adrese gidilir.
+    private var domainCozuldu = false
+
+    private suspend fun guncelDomainiCoz() {
+        if (domainCozuldu) return
+
+        var adres       = mainUrl
+        var cevapAlindi = false
+        for (adim in 0 until 5) {
+            val konum = try {
+                val cevap = app.get(adres, headers = getHeaders(adres), allowRedirects = false, timeout = 10L)
+                cevapAlindi = true
+                cevap.headers["Location"]
+            } catch (e: Exception) {
+                Log.w("DiziPal", "--> Domain kontrol edilemedi: ${e.message}")
+                null
+            } ?: break
+
+            val yeniAdres = Regex("""^https?://[^/]+""").find(konum)?.value ?: break
+            // ! Engel/uyarı sayfasına yönlendirmeyi yeni domain sanma
+            if (!yeniAdres.contains("dizipal", ignoreCase = true)) break
+            if (yeniAdres.equals(adres, ignoreCase = true)) break
+            adres = yeniAdres
+        }
+
+        if (adres != mainUrl) {
+            Log.d("DiziPal", "--> Domain güncellendi: $mainUrl -> $adres")
+            mainUrl = adres
+        }
+        if (cevapAlindi) domainCozuldu = true
+    }
+
+    // ! Eski domainle kaydedilmiş adresleri (ana sayfa listeleri, geçmiş, favoriler) güncel domaine taşı
+    private fun String.guncelDomaineTasi(): String {
+        val eskiKok = Regex("""^https?://[^/]+""").find(this)?.value ?: return this
+        if (!eskiKok.contains("dizipal", ignoreCase = true) || eskiKok == mainUrl) return this
+        return mainUrl + this.removePrefix(eskiKok)
+    }
+
     override val mainPage = mainPageOf(
         "${mainUrl}/yabanci-dizi-izle"        to "Yeni Diziler",
         "${mainUrl}/film-izle"                 to "Yeni Filmler",
@@ -81,10 +121,12 @@ class DiziPal : MainAPI() {
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        guncelDomainiCoz()
+        val sayfaUrl = request.data.guncelDomaineTasi()
         val url = if (page > 1) {
-            if (request.data.contains("?")) "${request.data}&page=$page" else "${request.data}?page=$page"
+            if (sayfaUrl.contains("?")) "${sayfaUrl}&page=$page" else "${sayfaUrl}?page=$page"
         } else {
-            request.data
+            sayfaUrl
         }
 
         val document = app.get(
@@ -158,6 +200,7 @@ class DiziPal : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
+        guncelDomainiCoz()
         return try {
             val jsonPayload = jacksonObjectMapper().writeValueAsString(
                 mapOf("action" to "searchContent", "params" to listOf(query))
@@ -192,6 +235,9 @@ class DiziPal : MainAPI() {
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
     override suspend fun load(url: String): LoadResponse? {
+        guncelDomainiCoz()
+        @Suppress("NAME_SHADOWING")
+        val url = url.guncelDomaineTasi()
         val document = app.get(url, interceptor = interceptor, headers = getHeaders(mainUrl)).document
         val html = document.html()
 
@@ -341,6 +387,9 @@ class DiziPal : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        guncelDomainiCoz()
+        @Suppress("NAME_SHADOWING")
+        val data = data.guncelDomaineTasi()
         Log.d("DiziPal", "--> loadLinks ÇAĞRILDI. Gelen URL: $data")
         val response = app.get(data, interceptor = interceptor, headers = getHeaders(mainUrl))
         val html = response.text

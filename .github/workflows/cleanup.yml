@@ -1,9 +1,7 @@
 name: "Eski Workflow Temizleyici"
 
+# ! GitHub Actions kullanımını düşük tutmak için zamanlanmış çalışma kapalı.
 on:
-  schedule:
-    # Her Pazar günü saat 00:00'da çalışır (UTC)
-    - cron: '0 0 * * 0'
   workflow_dispatch:
     # İstediğinde manuel olarak başlatabilmen için
 

@@ -6,10 +6,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
+# ! GitHub Actions kullanımını düşük tutmak için zamanlanmış çalışma kapalı.
+# ! Sadece Actions sekmesinden elle ("Run workflow") çalıştırılır.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: 11 */9 * * *
 
 jobs:
   DomainKontrol:
