@@ -16,7 +16,6 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.fixUrlNull
 import com.lagradost.cloudstream3.mainPageOf
-import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
@@ -30,7 +29,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
-import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
 class DiziPal : MainAPI() {
@@ -46,20 +44,18 @@ class DiziPal : MainAPI() {
     override var sequentialMainPageDelay       = 150L
     override var sequentialMainPageScrollDelay = 150L
 
-    // ! CloudFlare v2
-    private val cloudflareKiller by lazy { CloudflareKiller() }
-    private val interceptor      by lazy { CloudflareInterceptor(cloudflareKiller) }
+    // ! CloudFlare: Site tıklama isteyen doğrulama kullanıyor. CloudStream'in gizli WebView çözücüsü (CloudflareKiller)
+    // ! bunu geçemiyor ve her istekte 60 sn bekliyordu. Artık kullanıcının ⚙ simgesinden yaptığı doğrulamanın
+    // ! çerezi kullanılıyor; doğrulama yoksa beklemeden ne yapılacağı gösteriliyor (bkz. DiziPalDogrulama).
+    private val interceptor by lazy { CloudflareInterceptor() }
 
-    class CloudflareInterceptor(private val cloudflareKiller: CloudflareKiller): Interceptor {
+    class CloudflareInterceptor : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
-            val request  = chain.request()
-            val response = chain.proceed(request)
-            val doc      = Jsoup.parse(response.peekBody(1024 * 1024).string())
-
-            if (doc.html().contains("Just a moment")) {
-                return cloudflareKiller.intercept(chain)
+            val istek = DiziPalDogrulama.cerezleriEkle(chain.request())
+            val response = chain.proceed(istek)
+            if (DiziPalDogrulama.cloudflareMi(response)) {
+                Log.w("DiziPal", "--> Cloudflare doğrulaması gerekiyor: ${istek.url}")
             }
-
             return response
         }
     }
@@ -132,6 +128,7 @@ class DiziPal : MainAPI() {
         val document = app.get(
             url, timeout = 10000, interceptor = interceptor, headers = getHeaders(mainUrl)
         ).document
+        DiziPalDogrulama.dogrulamaGerekiyorsaUyar(document.title())
 
         val home = mutableListOf<SearchResponse>()
 
@@ -239,6 +236,7 @@ class DiziPal : MainAPI() {
         @Suppress("NAME_SHADOWING")
         val url = url.guncelDomaineTasi()
         val document = app.get(url, interceptor = interceptor, headers = getHeaders(mainUrl)).document
+        DiziPalDogrulama.dogrulamaGerekiyorsaUyar(document.title())
         val html = document.html()
 
         val isSeries = url.contains("/series/")
@@ -392,6 +390,7 @@ class DiziPal : MainAPI() {
         val data = data.guncelDomaineTasi()
         Log.d("DiziPal", "--> loadLinks ÇAĞRILDI. Gelen URL: $data")
         val response = app.get(data, interceptor = interceptor, headers = getHeaders(mainUrl))
+        DiziPalDogrulama.dogrulamaGerekiyorsaUyar(response.document.title())
         val html = response.text
 
         // 1. Yeni Next.js / React RSC içinden şifreli verileri çek
