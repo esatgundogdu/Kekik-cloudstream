@@ -6,6 +6,7 @@ import android.util.Log
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.Episode
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
@@ -26,12 +27,18 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 class DiziPal : MainAPI() {
+    companion object {
+        /** Tanı mesajlarında gösterilen eklenti sürümü (build.gradle.kts ile aynı tutulur). */
+        const val SURUM = 134
+    }
+
     override var mainUrl              = "https://dizipal1603.com"
     override var name                 = "DiziPal"
     override val hasMainPage          = true
@@ -45,38 +52,55 @@ class DiziPal : MainAPI() {
     override var sequentialMainPageScrollDelay = 150L
 
     // ! CloudFlare: Sayfalar Cloudflare doğrulamasının arkasında (arama API'si değil).
-    // ! Önce otomatik (görünmez WebView) denenir; olmazsa ⚙ ile elle doğrulama istenir (bkz. DiziPalDogrulama).
-    private val interceptor by lazy { CloudflareInterceptor() }
+    // ! 1) Doğrudan istek (WebView'in doğrulama çerezi varsa onunla)
+    // ! 2) Reddedilirse sayfa, doğrulamayı kendiliğinden geçen görünmez WebView'in içinden çekilir (DiziPalTarayici)
+    // ! 3) O da olmazsa ⚙ ile elle doğrulama istenir; hata mesajında tanı bilgisi gösterilir
+    private val cerezInterceptor = Interceptor { chain ->
+        chain.proceed(DiziPalDogrulama.cerezleriEkle(chain.request()))
+    }
 
-    class CloudflareInterceptor : Interceptor {
-        override fun intercept(chain: Interceptor.Chain): Response {
-            val ilkIstek = chain.request()
-            var response = chain.proceed(DiziPalDogrulama.cerezleriEkle(ilkIstek))
-            if (!DiziPalDogrulama.cloudflareMi(response)) return response
+    private class Sayfa(val html: String, val kaynak: String, val durum: Int, val adres: String) {
+        val document: Document by lazy { Jsoup.parse(html, adres) }
+        fun tani(): String = "kaynak=$kaynak http=$durum uzunluk=${html.length} başlık='${document.title().take(40)}'"
+    }
 
-            // Yönlendirmeden SONRAKİ gerçek adres (ör. 1602 -> 1603): doğrulama çerezi bu adrese yazılır
-            val hedefIstek = ilkIstek.newBuilder().url(response.request.url).build()
-            val hedefUrl   = hedefIstek.url.toString()
-            val eskiCerez  = DiziPalDogrulama.cfCerezi(hedefUrl)
+    private suspend fun sayfaGetir(url: String): Sayfa {
+        var tani = ""
 
-            // 1) Adres değişmiş ve yeni adres için çerez zaten varsa önce onunla dene
-            if (eskiCerez != null && response.request.url.host != ilkIstek.url.host) {
-                response.close()
-                response = chain.proceed(DiziPalDogrulama.cerezleriEkle(hedefIstek))
-                if (!DiziPalDogrulama.cloudflareMi(response)) return response
+        // 1) Doğrudan istek; yakın zamanda doğrulamaya takıldıysa 10 dk boyunca atla
+        if (System.currentTimeMillis() - DiziPalDogrulama.dogrudanIstekEngeli > 10 * 60_000L) {
+            try {
+                val yanit = app.get(url, interceptor = cerezInterceptor, headers = getHeaders(mainUrl), timeout = 20L)
+                val metin = yanit.text
+                if (!DiziPalDogrulama.cloudflareMi(yanit.code, yanit.headers["cf-mitigated"], metin)) {
+                    return Sayfa(metin, "dogrudan", yanit.code, yanit.url)
+                }
+                DiziPalDogrulama.dogrudanIstekEngeli = System.currentTimeMillis()
+                tani = "doğrudan=${yanit.code}/cf çerez=${if (DiziPalDogrulama.cerezVar(url)) "var" else "yok"}"
+                Log.w("DiziPal", "--> Doğrudan istek doğrulamaya takıldı ($tani), WebView deneniyor: $url")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e // kullanıcı sayfadan çıktı: WebView'e geçme
+            } catch (e: Exception) {
+                tani = "doğrudan=hata(${e.javaClass.simpleName})"
+                Log.w("DiziPal", "--> Doğrudan istek hatası: ${e.message}")
             }
-
-            // 2) Otomatik doğrulama (tıklama gerekmiyorsa geçer); başarılıysa yeni çerezle tekrar iste
-            if (DiziPalDogrulama.otomatikDogrula(hedefUrl, eskiCerez)) {
-                response.close()
-                response = chain.proceed(DiziPalDogrulama.cerezleriEkle(hedefIstek))
-            }
-
-            if (DiziPalDogrulama.cloudflareMi(response)) {
-                Log.w("DiziPal", "--> Cloudflare doğrulaması gerekiyor: $hedefUrl")
-            }
-            return response
+        } else {
+            tani = "doğrudan=atlandı"
         }
+
+        // 2) Görünmez WebView'in içinden
+        val baglam = DiziPalDogrulama.baglam
+            ?: throw ErrorLoadingException("DiziPal: uygulama bağlamı yok [tanı v$SURUM: $tani]")
+        val sonuc = DiziPalTarayici.getir(baglam, url, mainUrl)
+        if (sonuc.hata == null && !sonuc.cloudflare) {
+            return Sayfa(sonuc.govde, "webview", sonuc.durum, sonuc.adres.ifEmpty { url })
+        }
+
+        val webviewTani = sonuc.hata ?: "http=${sonuc.durum}/cf"
+        throw ErrorLoadingException(
+            "DiziPal sayfası alınamadı. DiziPal'in ⚙ simgesine basın, açılan pencerede site görünene kadar bekleyin " +
+            "(kutu çıkarsa işaretleyin), sonra yenileyin. [tanı v$SURUM: $tani | webview: $webviewTani]"
+        )
     }
 
     // ! Domain değişikliklerini uygulama içinde takip et:
@@ -119,6 +143,8 @@ class DiziPal : MainAPI() {
         return mainUrl + this.removePrefix(eskiKok)
     }
 
+    private var bosKategori = 0
+
     override val mainPage = mainPageOf(
         "${mainUrl}/yabanci-dizi-izle"        to "Yeni Diziler",
         "${mainUrl}/film-izle"                 to "Yeni Filmler",
@@ -144,10 +170,8 @@ class DiziPal : MainAPI() {
             sayfaUrl
         }
 
-        val document = app.get(
-            url, timeout = 10000, interceptor = interceptor, headers = getHeaders(mainUrl)
-        ).document
-        DiziPalDogrulama.dogrulamaGerekiyorsaUyar(document.title())
+        val sayfa    = sayfaGetir(url)
+        val document = sayfa.document
 
         val home = mutableListOf<SearchResponse>()
 
@@ -168,6 +192,20 @@ class DiziPal : MainAPI() {
                     if (home.none { it.url == res.url }) {
                         home.add(res)
                     }
+                }
+            }
+        }
+
+        // ! Tanı: ilk sayfada hiçbir kategoride kart çıkmazsa boş ekran yerine sebebi göster
+        if (page <= 1) {
+            if (request.data == mainPage.firstOrNull()?.data) bosKategori = 0
+            if (home.isEmpty()) {
+                bosKategori++
+                val bag = document.select("a[href]").size
+                val tani = "${sayfa.tani()} a.tc=${document.select("a.tc").size} bağlantı=$bag"
+                Log.w("DiziPal", "--> ${request.name}: kart bulunamadı ($tani)")
+                if (request.data == mainPage.lastOrNull()?.data && bosKategori >= mainPage.size) {
+                    throw ErrorLoadingException("DiziPal: sayfalar geldi ama içerik kartı bulunamadı [tanı v$SURUM: $tani]")
                 }
             }
         }
@@ -254,9 +292,9 @@ class DiziPal : MainAPI() {
         guncelDomainiCoz()
         @Suppress("NAME_SHADOWING")
         val url = url.guncelDomaineTasi()
-        val document = app.get(url, interceptor = interceptor, headers = getHeaders(mainUrl)).document
-        DiziPalDogrulama.dogrulamaGerekiyorsaUyar(document.title())
-        val html = document.html()
+        val sayfa    = sayfaGetir(url)
+        val document = sayfa.document
+        val html     = sayfa.html
 
         val isSeries = url.contains("/series/")
         val schemaType = if (isSeries) "TVSeries" else "Movie"
@@ -266,7 +304,7 @@ class DiziPal : MainAPI() {
             ?: document.selectFirst("h1")?.text()?.trim()
             ?: document.selectFirst("div.flex h2")?.text()?.trim()
             ?: document.selectFirst("span.tt")?.text()?.trim()
-            ?: return null
+            ?: throw ErrorLoadingException("DiziPal: içerik sayfası okunamadı [tanı v$SURUM: ${sayfa.tani()}]")
 
         val poster = jsonLd?.optString("image")?.takeIf { it.isNotBlank() }
             ?: document.selectFirst("div.hero img")?.attr("src")
@@ -408,9 +446,8 @@ class DiziPal : MainAPI() {
         @Suppress("NAME_SHADOWING")
         val data = data.guncelDomaineTasi()
         Log.d("DiziPal", "--> loadLinks ÇAĞRILDI. Gelen URL: $data")
-        val response = app.get(data, interceptor = interceptor, headers = getHeaders(mainUrl))
-        DiziPalDogrulama.dogrulamaGerekiyorsaUyar(response.document.title())
-        val html = response.text
+        val sayfa = sayfaGetir(data)
+        val html  = sayfa.html
 
         // 1. Yeni Next.js / React RSC içinden şifreli verileri çek
         val ctMatch   = Regex("""\\*"ciphertext\\*"\s*:\s*\\*"([^\\"]+)\\*"""").find(html)?.groupValues?.get(1)
@@ -426,12 +463,12 @@ class DiziPal : MainAPI() {
             decryptDizipalParams(ctMatch, ivMatch, saltMatch, passphrase)
         } else {
             // Fallback: Eski DOM veya doğrudan iframe ara
-            val encryptedText = response.document.selectFirst("div[data-rm-k=true]")?.text() ?: ""
+            val encryptedText = sayfa.document.selectFirst("div[data-rm-k=true]")?.text() ?: ""
             if (encryptedText.isNotEmpty()) {
                 decryptDizipalData(encryptedText)
             } else {
                 Log.w("DiziPal", "--> DİKKAT: Şifreli veri DOM'da YOK! Fallback iframe aranıyor...")
-                response.document.selectFirst("iframe")?.attr("src") ?: ""
+                sayfa.document.selectFirst("iframe")?.attr("src") ?: ""
             }
         }
 
