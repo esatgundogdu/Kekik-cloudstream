@@ -12,16 +12,20 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.network.WebViewResolver
+import kotlinx.coroutines.runBlocking
 import okhttp3.Request
 import okhttp3.Response
 
 /**
- * DiziPal sayfaları tıklama isteyen bir Cloudflare doğrulamasının arkasında.
- * CloudStream'in gizli WebView çözücüsü bu kutuyu işaretleyemediği için her istekte 60 sn bekleyip vazgeçiyor.
+ * DiziPal sayfaları Cloudflare doğrulamasının arkasında.
  *
- * Çözüm: Doğrulamayı kullanıcı, eklentinin ⚙ (ayarlar) simgesiyle açılan uygulama içi WebView'de kendisi yapar.
- * Oluşan cf_clearance çerezi uygulamanın ortak CookieManager'ına yazılır; sayfa istekleri bu çerezi
- * ve aynı WebView User-Agent'ını kullanır.
+ * 1) Otomatik: CloudStream'in CloudflareKiller'ı gibi siteyi görünmez bir WebView'de açar; Cloudflare tıklama
+ *    istemeden geçirirse cf_clearance çerezi oluşur. CloudflareKiller'dan farkı: çerezi yönlendirmeden SONRAKİ
+ *    adreste arar (domain 1602 -> 1603 gibi değişince eski adreste arayıp her istekte 60 sn bekliyordu).
+ * 2) Elle: Otomatik geçiş olmazsa kullanıcı eklentinin ⚙ simgesiyle açılan pencerede kutuyu kendisi işaretler.
+ *
+ * Her iki durumda çerez uygulamanın ortak CookieManager'ına yazılır; sayfa istekleri bu çerezi ve aynı
+ * WebView User-Agent'ını kullanır.
  */
 object DiziPalDogrulama {
     private const val TAG = "DiziPal"
@@ -29,8 +33,77 @@ object DiziPalDogrulama {
     /** Varsayılan WebView User-Agent'ını okumak için uygulama bağlamı (eklenti yüklenirken atanır). */
     var baglam: Context? = null
 
+    /** Otomatik denemenin en fazla süresi (CloudStream varsayılanı 60 sn). */
+    private const val OTOMATIK_SURE_MS = 30_000L
+
+    /** Otomatik deneme başarısız olursa bu süre boyunca tekrar denenmez; her istek 30 sn beklemesin. */
+    private const val BEKLEME_SURESI_MS = 3 * 60_000L
+
+    @Volatile
+    private var sonBasarisizDeneme = 0L
+    private val kilit = Any()
+
+    /** Adres için CookieManager'daki cf_clearance değeri (yoksa null). */
+    fun cfCerezi(url: String): String? {
+        val cerez = try {
+            CookieManager.getInstance().getCookie(url)
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        return cerez.split(";")
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("cf_clearance=") }
+            ?.removePrefix("cf_clearance=")
+    }
+
+    /**
+     * Siteyi görünmez WebView'de açıp Cloudflare'in kendiliğinden geçirmesini bekler.
+     * @return eskiCerez'den farklı yeni bir cf_clearance oluştuysa true
+     */
+    fun otomatikDogrula(url: String, eskiCerez: String?): Boolean {
+        fun yeniCerezVar(): Boolean = cfCerezi(url)?.let { it != eskiCerez } == true
+
+        if (System.currentTimeMillis() - sonBasarisizDeneme < BEKLEME_SURESI_MS) return false
+
+        synchronized(kilit) {
+            // Beklerken başka bir istek doğrulamayı tamamlamış olabilir
+            if (yeniCerezVar()) return true
+            if (System.currentTimeMillis() - sonBasarisizDeneme < BEKLEME_SURESI_MS) return false
+
+            Log.d(TAG, "--> Otomatik Cloudflare doğrulaması deneniyor: $url")
+            try {
+                runBlocking {
+                    WebViewResolver(
+                        interceptUrl   = Regex(".^"),        // adres ile durma, sadece çerezi bekle
+                        additionalUrls = listOf(Regex(".")),
+                        userAgent      = null,               // Cloudflare varsayılan WebView UA istiyor
+                        useOkhttp      = false,
+                        timeout        = OTOMATIK_SURE_MS
+                    ).resolveUsingWebView(url) { yeniCerezVar() }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "--> Otomatik doğrulama hatası: ${e.message}")
+            }
+
+            val basarili = yeniCerezVar()
+            if (basarili) {
+                try { CookieManager.getInstance().flush() } catch (_: Exception) { }
+                Log.d(TAG, "--> Otomatik Cloudflare doğrulaması başarılı")
+            } else {
+                sonBasarisizDeneme = System.currentTimeMillis()
+                Log.w(TAG, "--> Otomatik doğrulama olmadı; ⚙ ile elle doğrulama gerekiyor")
+            }
+            return basarili
+        }
+    }
+
+    /** Elle doğrulama yapıldığında bekleme süresini sıfırla. */
+    fun elleDogrulandi() {
+        sonBasarisizDeneme = 0L
+    }
+
     const val DOGRULAMA_MESAJI =
-        "Cloudflare doğrulaması gerekiyor. Ayarlar › Eklentiler'de (ya da ana sayfadaki kaynak listesinde) " +
+        "Cloudflare doğrulaması otomatik geçilemedi. Ayarlar › Eklentiler'de (ya da ana sayfadaki kaynak listesinde) " +
         "DiziPal'in ⚙ simgesine basın, açılan sayfadaki kutuyu işaretleyin, sonra sayfayı yenileyin."
 
     /** Kullanıcının uygulama içi WebView'de geçtiği doğrulamanın çerezini ve User-Agent'ını isteğe ekler. */
@@ -104,6 +177,7 @@ object DiziPalDogrulama {
                 if (!bildirildi && !hala && cerez?.contains("cf_clearance") == true) {
                     bildirildi = true
                     cookieManager.flush()
+                    elleDogrulandi()
                     Log.d(TAG, "--> Cloudflare doğrulaması tamamlandı: $sayfaUrl")
                     Toast.makeText(
                         context,

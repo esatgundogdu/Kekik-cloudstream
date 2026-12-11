@@ -44,17 +44,36 @@ class DiziPal : MainAPI() {
     override var sequentialMainPageDelay       = 150L
     override var sequentialMainPageScrollDelay = 150L
 
-    // ! CloudFlare: Site tıklama isteyen doğrulama kullanıyor. CloudStream'in gizli WebView çözücüsü (CloudflareKiller)
-    // ! bunu geçemiyor ve her istekte 60 sn bekliyordu. Artık kullanıcının ⚙ simgesinden yaptığı doğrulamanın
-    // ! çerezi kullanılıyor; doğrulama yoksa beklemeden ne yapılacağı gösteriliyor (bkz. DiziPalDogrulama).
+    // ! CloudFlare: Sayfalar Cloudflare doğrulamasının arkasında (arama API'si değil).
+    // ! Önce otomatik (görünmez WebView) denenir; olmazsa ⚙ ile elle doğrulama istenir (bkz. DiziPalDogrulama).
     private val interceptor by lazy { CloudflareInterceptor() }
 
     class CloudflareInterceptor : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
-            val istek = DiziPalDogrulama.cerezleriEkle(chain.request())
-            val response = chain.proceed(istek)
+            val ilkIstek = chain.request()
+            var response = chain.proceed(DiziPalDogrulama.cerezleriEkle(ilkIstek))
+            if (!DiziPalDogrulama.cloudflareMi(response)) return response
+
+            // Yönlendirmeden SONRAKİ gerçek adres (ör. 1602 -> 1603): doğrulama çerezi bu adrese yazılır
+            val hedefIstek = ilkIstek.newBuilder().url(response.request.url).build()
+            val hedefUrl   = hedefIstek.url.toString()
+            val eskiCerez  = DiziPalDogrulama.cfCerezi(hedefUrl)
+
+            // 1) Adres değişmiş ve yeni adres için çerez zaten varsa önce onunla dene
+            if (eskiCerez != null && response.request.url.host != ilkIstek.url.host) {
+                response.close()
+                response = chain.proceed(DiziPalDogrulama.cerezleriEkle(hedefIstek))
+                if (!DiziPalDogrulama.cloudflareMi(response)) return response
+            }
+
+            // 2) Otomatik doğrulama (tıklama gerekmiyorsa geçer); başarılıysa yeni çerezle tekrar iste
+            if (DiziPalDogrulama.otomatikDogrula(hedefUrl, eskiCerez)) {
+                response.close()
+                response = chain.proceed(DiziPalDogrulama.cerezleriEkle(hedefIstek))
+            }
+
             if (DiziPalDogrulama.cloudflareMi(response)) {
-                Log.w("DiziPal", "--> Cloudflare doğrulaması gerekiyor: ${istek.url}")
+                Log.w("DiziPal", "--> Cloudflare doğrulaması gerekiyor: $hedefUrl")
             }
             return response
         }
